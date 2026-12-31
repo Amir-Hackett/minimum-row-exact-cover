@@ -38,6 +38,7 @@ ENDS = bytes(1 if x & 64 else 0 for x in range(256))
 LOW6 = bytes(x & 63 for x in range(256))
 BITS = [1 << x for x in range(64)]
 W = [1 << (43 - i) for i in range(44)]  # row i at bit 43 - i
+WR = [tuple(W[r - 1::-1]) if r else () for r in range(45)]  # rows r-1 .. 0
 REV = [bytes(range(c - 1, -1, -1)) for c in range(23)]
 IDX = [str(i) for i in range(44)]
 T01 = bytes.maketrans(b"01", b"\x00\x01")
@@ -63,7 +64,8 @@ def instances(data):
         toks = (b"0\n" + rest + data[pos:cut]).split(b" ")
         pos = cut
         c2 = bytes(map(CODE.__getitem__, toks))
-        bnd = list(compress(range(len(toks)), c2.translate(ENDS)))  # line ends
+        ends = c2.translate(ENDS)  # 1 at the token that ends a line
+        bnd = list(compress(range(len(toks)), ends))  # line ends
         codes = c2.translate(LOW6)
         nlines = len(bnd)
         # Relabel each instance's columns, rarest first, as the highest bits: the
@@ -91,11 +93,11 @@ def instances(data):
         if not hdr and pos >= n:
             raise ValueError("input ends inside an instance")
         # every line's mask from prefix sums of the tokens' bits
-        P = list(accumulate(map(BITS.__getitem__, b"".join(pieces))))
-        PB = list(map(P.__getitem__, bnd[:h]))
+        # (the pieces end at the last token of line h - 1, so PB has h entries)
+        PB = list(compress(accumulate(map(BITS.__getitem__, b"".join(pieces))), ends))
         M = list(map(sub, PB[1:], PB))  # M[j - 1]: mask of line j
         for h, r, c, rare in hdr:
-            yield M[h:h + r], r, c, rare
+            yield M[h + r - 1:h - 1:-1], r, c, rare  # rows R-1 down to 0
 
 
 def solve_all(data):
@@ -105,7 +107,7 @@ def solve_all(data):
         if not rare:  # a column that no row holds
             app("-1")
             continue
-        d = dict(zip(ms[::-1], W[r - 1::-1]))  # of equal rows the lowest index
+        d = dict(zip(ms, WR[r]))  # rows from the last: of equal rows the lowest index
         full = (1 << c) - 1
         w = d.get(full)
         if w is not None:
