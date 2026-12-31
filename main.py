@@ -1,7 +1,9 @@
 """Minimum-row exact cover.
 
-The whole file is read at once and turned into row masks in bulk (see solve_all),
-with each instance's columns relabelled rarest first. A row whose columns equal an
+The file is read at once and turned into row masks in bulk, a block of about
+16 KB of text at a time so that the work lists stay small and reuse the same
+memory (see instances), with each instance's columns relabelled rarest first.
+A row whose columns equal an
 earlier row's is dropped as a finisher (the earlier, lower index is the only one
 that can be in the best answer). The search goes level by level: a level is a
 number of rows taken, a state is the set of columns still open, and each state
@@ -36,44 +38,76 @@ ENDS = bytes(1 if x & 64 else 0 for x in range(256))
 LOW6 = bytes(x & 63 for x in range(256))
 BITS = [1 << x for x in range(64)]
 W = [1 << (43 - i) for i in range(44)]  # row i at bit 43 - i
+WR = [tuple(W[r - 1::-1]) if r else () for r in range(45)]  # rows r-1 .. 0
 REV = [bytes(range(c - 1, -1, -1)) for c in range(23)]
 IDX = [str(i) for i in range(44)]
 T01 = bytes.maketrans(b"01", b"\x00\x01")
 
 
-def solve_all(data):
+BLOCK = 16384  # bytes of text laid out at a time, so the work lists stay small
+
+
+def instances(data):
+    """Yield (row masks, R, C, rows holding the rarest column) per instance.
+
+    The text goes in blocks of whole lines; a block's unfinished instance is
+    carried into the next. Each block is prefixed with a dummy line "0", so
+    line 0 is never an instance's and line h >= 1 starts the next one.
+    """
     nl = data.index(b"\n")
     t = int(data[:nl])
-    toks = data.split(b" ")
-    toks[0] = b"0\n" + toks[0][nl + 1:]
-    c2 = bytes(map(CODE.__getitem__, toks))
-    bnd = list(compress(range(len(toks)), c2.translate(ENDS)))  # line ends
-    codes = c2.translate(LOW6)
-    # Relabel each instance's columns, rarest first, as the highest bits: the
-    # rows holding the highest open column are then one run of sorted masks.
-    pieces = [codes[0:1]]
-    hdr = []
-    h = 1  # line 0 is T; line h is an instance's "R C"
-    for _ in range(t):
-        r = POST[toks[bnd[h - 1]]]
-        c = codes[bnd[h]]
-        seg = codes[bnd[h]:bnd[h + r] + 1]
-        order = sorted(range(c), key=seg.count)
-        pieces.append(seg.translate(bytes.maketrans(bytes(order), REV[c])))
-        hdr.append((h, r, c, seg.count(order[0])))
-        h += r + 1
-    # every line's mask from prefix sums of the tokens' bits
-    P = list(accumulate(map(BITS.__getitem__, b"".join(pieces))))
-    PB = list(map(P.__getitem__, bnd))
-    M = list(map(sub, PB[1:], PB))  # M[j - 1]: mask of line j
+    pos = nl + 1
+    n = len(data)
+    rest = b""
+    while t:
+        cut = data.find(b"\n", pos + BLOCK) + 1 or n
+        toks = (b"0\n" + rest + data[pos:cut]).split(b" ")
+        pos = cut
+        c2 = bytes(map(CODE.__getitem__, toks))
+        ends = c2.translate(ENDS)  # 1 at the token that ends a line
+        bnd = list(compress(range(len(toks)), ends))  # line ends
+        codes = c2.translate(LOW6)
+        nlines = len(bnd)
+        # Relabel each instance's columns, rarest first, as the highest bits: the
+        # rows holding the highest open column are then one run of sorted masks.
+        pieces = [codes[0:1]]
+        hdr = []
+        h = 1  # line h is an instance's "R C"
+        while t and h < nlines:
+            r = POST[toks[bnd[h - 1]]]
+            if h + r >= nlines:  # its last row is in the next block
+                break
+            c = codes[bnd[h]]
+            seg = codes[bnd[h]:bnd[h + r] + 1]
+            order = sorted(range(c), key=seg.count)
+            pieces.append(seg.translate(bytes.maketrans(bytes(order), REV[c])))
+            hdr.append((h, r, c, seg.count(order[0])))
+            h += r + 1
+            t -= 1
+        if h < nlines:
+            j = bnd[h - 1]
+            tok = toks[j]
+            rest = tok[tok.index(b"\n") + 1:] + b" " + b" ".join(toks[j + 1:])
+        else:
+            rest = b""
+        if not hdr and pos >= n:
+            raise ValueError("input ends inside an instance")
+        # every line's mask from prefix sums of the tokens' bits
+        # (the pieces end at the last token of line h - 1, so PB has h entries)
+        PB = list(compress(accumulate(map(BITS.__getitem__, b"".join(pieces))), ends))
+        M = list(map(sub, PB[1:], PB))  # M[j - 1]: mask of line j
+        for h, r, c, rare in hdr:
+            yield M[h + r - 1:h - 1:-1], r, c, rare  # rows R-1 down to 0
+
+
+def solve_all(data):
     out = []
     app = out.append
-    for h, r, c, rare in hdr:
+    for ms, r, c, rare in instances(data):
         if not rare:  # a column that no row holds
             app("-1")
             continue
-        ms = M[h:h + r]
-        d = dict(zip(ms[::-1], W[r - 1::-1]))  # of equal rows the lowest index
+        d = dict(zip(ms, WR[r]))  # rows from the last: of equal rows the lowest index
         full = (1 << c) - 1
         w = d.get(full)
         if w is not None:
@@ -91,14 +125,14 @@ def solve_all(data):
                 app(" ".join(compress(IDX, format(best, "044b").encode().translate(T01))))
                 break
             nxt = {}
-            get = nxt.get
+            sd = nxt.setdefault
             for o, s in states.items():
                 hb = o.bit_length()
                 for nm, w in items[st[hb - 1]:st[hb]]:
-                    if nm & o == nm:
-                        k = o ^ nm
+                    k = o ^ nm
+                    if not k & nm:  # nm lies within the open set o
                         v = s | w
-                        if get(k, -1) < v:
+                        if sd(k, v) < v:
                             nxt[k] = v
             if not nxt:
                 app("-1")
@@ -116,6 +150,7 @@ def main():
         data = fh.read()
     with open(os.path.join(outd, name[:-3] + ".out"), "w") as fh:
         fh.write(solve_all(data))
+    os._exit(0)  # the output is closed; skip freeing every object one by one
 
 
 if __name__ == "__main__":
