@@ -150,12 +150,13 @@ def convert(body):
     D = V >> 4 & one  # digits
     L = V >> 7 & one  # LFs
     TEN = D & D >> 8
-    V += ((V & TEN * 15) * 10) << 8
     FD = L << 8 & one  # a line's first digit
     FT = FD & TEN
-    V |= TEN * 255 | L * 0x7F
-    V += (FD ^ FT | FT << 8) * 0x40  # onto the first number's units digit
-    s = V.to_bytes(n, "little").translate(TO, b"\x00\xff\x54")
+    # ten times each tens digit into the byte after it; 0x40 onto the first
+    # number's units digit (FD + 255 FT moves a tens digit's flag one byte on)
+    V += (V & TEN * 15) * 2560 + (FD + FT * 255) * 64
+    V |= TEN * 255
+    s = V.to_bytes(n, "little").translate(TO, b"\x00\xff\x54\x80")
     return s.replace(b"\x51", b"\x51\xfe\xfe").replace(b"\x52", b"\x52\xfe").replace(b"\x55", b"\x55\xfe\xfe")
 
 
@@ -241,14 +242,9 @@ def solve(insts):
             continue
         keys = sorted(d)
         st = list(map(bisect_left, repeat(keys, c + 1), BITSL[c]))
-        states = {full: 0}
+        states = {full: 0}  # level 0; full is no row (d.get above)
         dk = d.keys()
         while True:
-            hit = dk & states.keys()  # open set is itself a row: cover found
-            if hit:
-                best = max([states[o] | d[o] for o in hit])
-                app(" ".join(compress(IDX, format(best, "044b").encode().translate(T01))))
-                break
             nxt = {}
             sd = nxt.setdefault
             for o, s in states.items():
@@ -263,6 +259,11 @@ def solve(insts):
                 app("-1")
                 break
             states = nxt
+            hit = dk & states.keys()  # open set is itself a row: cover found
+            if hit:
+                best = max([states[o] | d[o] for o in hit])
+                app(" ".join(compress(IDX, format(best, "044b").encode().translate(T01))))
+                break
     return "\n".join(out) + "\n"
 
 
