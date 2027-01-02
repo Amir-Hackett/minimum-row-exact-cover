@@ -3,7 +3,7 @@
 The file is read at once and turned into row masks in bulk, a block of about
 8 KB of text at a time so that the work stays small and reuses the same memory:
 arithmetic on the text as one whole number makes every number one byte and
-every line a 5-byte record (see convert), each instance's columns are relabelled
+every line a 4-byte record (see convert), each instance's columns are relabelled
 rarest first, and the masks of all rows of a block come from strided slices
 (see bulk). Text in another form (a header with R <= 4) goes to the reader of
 the earlier version, which takes any valid text (see instances).
@@ -27,17 +27,22 @@ from operator import sub
 # Splitting the text on spaces alone leaves a newline inside the token that ends
 # each line ("5\n2": last column 5 of a row, then the first number of the next
 # line). CODE maps every possible token to the number before its newline, with
-# 64 added when the token ends a line.
+# 64 added when the token ends a line. Built only when this reader is used.
 CODE = {}
 POST = {}
-for _a in range(45):
-    _s = str(_a).encode()
-    CODE[_s] = _a
-    CODE[_s + b"\n"] = _a | 64
-    for _b in range(45):
-        _t = _s + b"\n" + str(_b).encode()
-        CODE[_t] = _a | 64
-        POST[_t] = _b
+
+
+def tables():
+    for a in range(45):
+        s = str(a).encode()
+        CODE[s] = a
+        CODE[s + b"\n"] = a | 64
+        for b in range(45):
+            t = s + b"\n" + str(b).encode()
+            CODE[t] = a | 64
+            POST[t] = b
+
+
 ENDS = bytes(1 if x & 64 else 0 for x in range(256))
 LOW6 = bytes(x & 63 for x in range(256))
 BITS = [1 << x for x in range(64)]
@@ -80,6 +85,8 @@ def instances(data):
     carried into the next. Each block is prefixed with a dummy line "0", so
     line 0 is never an instance's and line h >= 1 starts the next one.
     """
+    if not CODE:
+        tables()
     nl = data.index(b"\n")
     t = int(data[:nl])
     pos = nl + 1
@@ -127,14 +134,15 @@ def instances(data):
 
 
 def convert(body):
-    """Lay out text that starts with an LF and ends before one as 5-byte records.
+    """Lay out text that starts with an LF and ends before one as 4-byte records.
 
     The text is one whole number with a byte per character. Arithmetic on it
     finds the tens digits (a digit before a digit) and adds ten times each into
     its units byte, flags every line's first number with 0x40, and marks the
     tens digits and the LFs for deletion, so after one translate every number is
-    one byte. A row "k c1 .. ck" becomes 0x50+k, 4 - k fillers 0xFE and its
-    columns; a header "R C" becomes 0x55, three fillers and C.
+    one byte. A row "k c1 .. ck" becomes its columns, after 0x50+k and 3 - k
+    fillers 0xFE when k < 4 (a count of 4 is deleted); a header "R C" becomes
+    0x55, two fillers and C.
     """
     n = len(body)
     V = int.from_bytes(body.translate(TA), "little")
@@ -147,9 +155,8 @@ def convert(body):
     FT = FD & TEN
     V |= TEN * 255 | L * 0x7F
     V += (FD ^ FT | FT << 8) * 0x40  # onto the first number's units digit
-    s = V.to_bytes(n, "little").translate(TO, b"\x00\xff")
-    return (s.replace(b"\x51", b"\x51\xfe\xfe\xfe").replace(b"\x52", b"\x52\xfe\xfe")
-            .replace(b"\x53", b"\x53\xfe").replace(b"\x55", b"\x55\xfe\xfe\xfe"))
+    s = V.to_bytes(n, "little").translate(TO, b"\x00\xff\x54")
+    return s.replace(b"\x51", b"\x51\xfe\xfe").replace(b"\x52", b"\x52\xfe").replace(b"\x55", b"\x55\xfe\xfe")
 
 
 def bulk(data):
@@ -175,25 +182,25 @@ def bulk(data):
             q = n
         S = carry + convert(data[pos:q])
         pos = q
-        N = len(S) // 5
-        fl = S[0::5].translate(ISH)
+        N = len(S) // 4
+        fl = S[0::4].translate(ISH)
         H = list(compress(range(N), fl))  # header records
-        if len(S) != 5 * N or not H or H[0]:
+        if len(S) != 4 * N or not H or H[0]:
             raise ValueError
         if pos < n:
-            carry = S[5 * H[-1]:]
+            carry = S[4 * H[-1]:]
         else:
             H.append(N)
-        Cs = bytes(compress(S[4::5], fl)).translate(SUB16)
+        Cs = bytes(compress(S[3::4], fl)).translate(SUB16)
         pieces = []
         app = pieces.append
         for h, e, c in zip(H, H[1:], Cs):
-            seg = S[5 * h:5 * e]  # the header (C is 16 + c, never relabelled) and rows
+            seg = S[4 * h:4 * e]  # the header (C is 16 + c, never relabelled) and rows
             app(seg.translate(bytes.maketrans(bytes(sorted(RNG[c], key=seg.count)), REV[c])))
         RS = b"".join(pieces)
-        nr = len(RS) // 5
+        nr = len(RS) // 4
         buf = bytearray(4 * nr)
-        Q = [RS[p::5] for p in range(1, 5)]
+        Q = [RS[p::4] for p in range(4)]
         for b in range(3):
             tb = TB[b]
             x = (int.from_bytes(Q[0].translate(tb), "little") + int.from_bytes(Q[1].translate(tb), "little")
